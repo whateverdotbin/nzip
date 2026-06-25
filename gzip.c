@@ -93,7 +93,31 @@ enum DeflateBtype {
     DFLT_DYNAMIC,   /* Dynamic codes */
     DFLT_RESERVED,  /* Reserved */    
 };
-
+/**
+ *  Entry to the fixed prefix code table
+ *  
+ *  @code: Prefix code.
+ *  @bits: How much bits corrend to prefix code.
+ */
+typedef struct {
+    short code;
+    short bits;
+} fixed_table_ent_t;
+/**
+ *  Sliding Window for fixed code compression
+ * 
+ *  How It Works:
+ *  1)  Read byte from source.
+ *  2)  Add it to sliding window.
+ *  3)  Use to backtracking.
+ */
+struct sliding_window {
+    uint16_t pos;
+    #define SLIDING_WINDOW_SZ 32768
+    uint8_t buffer[SLIDING_WINDOW_SZ];
+    /* optimisation flag */
+    bool is_overlap;
+};
 /**
  *  Context struct with frequenly used properties which are shared between functions
  * 
@@ -126,43 +150,74 @@ struct gzip_ctx {
     size_t (*fill_src)(struct gzip_ctx *ctx);
     int read_len;
     size_t src_left;
+    struct sliding_window sw;
     enum DeflateBtype btype;
     uint32_t crc32;
 };
 
+static void sw_init(struct sliding_window *sw)
+{
+    sw->pos = 0;
+    sw->is_overlap = false;
+}
 
-char *get_src(struct gzip_ctx *ctx)
+static void sw_add_entry(struct sliding_window *sw, uint8_t entry)
+{
+    sw->buffer[sw->pos] = entry;
+    sw->pos = (sw->pos + 1) & (SLIDING_WINDOW_SZ - 1);
+    if(sw->pos == 0)
+        sw->is_overlap = true;
+}
+
+static int sw_find_entry(struct sliding_window *sw, uint8_t entry)
+{
+    int walker = 0;
+
+    if(sw->is_overlap)
+        walker = (sw->pos + 1) & (SLIDING_WINDOW_SZ - 1);
+
+    for(int i = sw->pos; i != walker; i = ((i + 1) & (SLIDING_WINDOW_SZ - 1))){
+        if(sw->buffer[i] == entry){
+            printf("find entry;\n");
+            return 1;
+        }
+    }
+
+    printf("entry not find\n");
+    return 0;
+}
+
+static uint16_t convert_short(uint16_t byte_short)
+{
+    if(IS_BE)
+        return ntohs(byte_short);
+    return byte_short;
+}
+
+static uint32_t convert_int(uint32_t byte_int)
+{
+    if(IS_BE)
+        return ntohl(byte_int);
+    return byte_int;
+}
+
+static char *get_src(struct gzip_ctx *ctx)
 {
     return ctx->__src + ctx->src_lo;
 }
 
-void advance_src(struct gzip_ctx *ctx, int len)
-{
-    return;
-}
-
-size_t fill_src_str(struct gzip_ctx *ctx)
+static size_t fill_src_str(struct gzip_ctx *ctx)
 {
     ctx->src_left = strnlen((char *)ctx->__src + ctx->src_lo, ctx->read_len);
     return ctx->src_left;
 }
 
-size_t fill_src_stdin(struct gzip_ctx *ctx)
+static size_t fill_src_stdin(struct gzip_ctx *ctx)
 {
     ctx->src_left = fread(ctx->__src, 1, ctx->read_len, ctx->__src_stdin);
     ctx->src_lo = 0;
     return ctx->src_left;
 }
-/**
- *  Entry to the fixed prefix code table
- *  
- *  @code: Prefix code.
- *  @bits: How much bits corrend to prefix code.
- */
-typedef struct {
-    short code;
-    short bits;
-} fixed_table_ent_t;
 /**
  *  Holds buffer with bits for fixed table compression.
  *  
@@ -195,9 +250,6 @@ struct ft_window {
 static void flush_window(FILE *dst, struct ft_window *ftw, bool is_last)
 {
     if(is_last && ftw->bit_lo % 8){
-        printf("byte_lo: %d\n", ftw->bit_lo / 8);
-        printf("byte_lo ofs: %d\n", ftw->bit_lo % 8);
-        printf("byte: %d\n", ftw->window[ftw->bit_lo / 8]);
         ftw->window[ftw->bit_lo / 8] &= (1 << ftw->bit_lo % 8) - 1;
         ftw->bit_lo = ALIGN_8(ftw->bit_lo);
     }
@@ -308,32 +360,6 @@ static void ftw_add_fte(struct ft_window *ftw, fixed_table_ent_t *fte)
     __add_fte(ftw, fte);
 }
 
-/* It seems I...Don't need it xDD */
-static uint8_t convert_byte(uint8_t byte)
-{
-    uint8_t new_byte;
-
-    new_byte = (byte << 7) | (byte >> 7) |
-               ((byte & 0x02) << 5) | ((byte & 0x40) >> 5) |
-               ((byte & 0x04) << 3) | ((byte & 0x20) >> 3) |
-               ((byte & 0x08) << 1) | ((byte & 0x10) >> 1);
-    
-    return new_byte;
-};
-
-static uint16_t convert_short(uint16_t byte_short)
-{
-    if(IS_BE)
-        return ntohs(byte_short);
-    return byte_short;
-}
-
-static uint32_t convert_int(uint32_t byte_int)
-{
-    if(IS_BE)
-        return ntohl(byte_int);
-    return byte_int;
-}
 /**
  *  first byte = IS_LAST bit + BTYPE + 5 bit padding
  *  +----+---+---+---+---+================================+
@@ -418,7 +444,7 @@ static void generate_fixed_table(fixed_table_ent_t *fixed_table)
 }
 
 /** 
- *  Start with a prefix codes. Than enable backreference! 
+ *  TODO: add backtracking (Sliding Window)
  */
 static int deflate_fixed(struct gzip_ctx *ctx)
 {
@@ -444,7 +470,6 @@ static int deflate_fixed(struct gzip_ctx *ctx)
             entry = ft_entry_get(fixed_table, (unsigned char)get_src(ctx)[i]);
             if(entry == (void *)-EINVAL)
                 return -EINVAL;
-            printf("i: %d\tsrc: 0x%X\n", i, (unsigned char)get_src(ctx)[i]);
             ftw_add_fte(&buffer, entry);
         }
         ctx->crc32 = update_crc(ctx->crc32, get_src(ctx), stream_len);
@@ -455,11 +480,43 @@ static int deflate_fixed(struct gzip_ctx *ctx)
     return 0;
 };
 
-/**
- *  WARNING: deflate algo has 1, but very IMPORTANT rule
- *      [] Data elements are packed into byte with bits started from LSb (b0 ... b7)
- *      [] Huffman codes are packed into byte with bits started from MSb (b7 ... b0)
- */
+static int deflate_fixed_backtracking(struct gzip_ctx *ctx)
+{
+    int stream_len;
+    bool is_last = false;
+    struct ft_window buffer;
+    fixed_table_ent_t fixed_table[FIXED_PREIX_TABLE_SZ];
+    fixed_table_ent_t *entry;
+
+    init_ftw(&buffer, ctx);
+    generate_fixed_table(fixed_table);
+
+    while(!is_last){
+        stream_len = ctx->fill_src(ctx);
+        if(stream_len < ctx->read_len)
+            is_last = true;
+
+        ftw_add_bit(&buffer, is_last);
+        ftw_add_bit(&buffer, 1);
+        ftw_add_bit(&buffer, 0);
+
+        for(int i = 0; i < stream_len; i++){
+            entry = ft_entry_get(fixed_table, (unsigned char)get_src(ctx)[i]);
+            if(entry == (void *)-EINVAL)
+                return -EINVAL;
+            
+            /* TODO: backtracking here */
+            ftw_add_fte(&buffer, entry);
+        }
+        ctx->crc32 = update_crc(ctx->crc32, get_src(ctx), stream_len);
+        ctx->src_sz += stream_len;
+        ftw_add_fte(&buffer, &fixed_table[EOB]);
+    }
+    buffer.flush(ctx->dst, &buffer, 1);
+    return 0;
+};
+
+
 static int deflate(struct gzip_ctx *ctx)
 {
     switch(ctx->btype){
@@ -481,10 +538,11 @@ static void pack_ftr(struct gzip_ctx *ctx)
     fwrite(&ctx->src_sz, 4, 1, ctx->dst);
 }
 
-
+/* TODO: add cmd line parser */
 int main(int argc, char *argv[])
 {
     struct gzip_ctx ctx;
+    struct sliding_window sw;
 
     if(argc <= 1){
         fprintf(stderr, "destination file should be provided\n");
@@ -496,12 +554,6 @@ int main(int argc, char *argv[])
         fprintf(stderr, "%s fopen failed\n", argv[1]);
         exit(EXIT_FAILURE);
     }
-
-    /* TODO: get the read_len from cmd line args */
-
-    /**
-     *  If STDIN mode else STRING mode
-     */
 
     if(argc == 2){
         ctx.__src_stdin = stdin;
@@ -524,6 +576,7 @@ int main(int argc, char *argv[])
     ctx.btype = DFLT_FIXED;
     ctx.src_left = ctx.read_len;
     ctx.crc32 = 0;
+
 
     pack_hdr(&ctx);
     deflate(&ctx);
