@@ -2,7 +2,7 @@ AD := assets
 BD := build
 ID := include 
 CC := gcc
-files := CRC32.c sw.c gzip.c
+files := CRC32.c sw.c nzip.c
 
 nzip: $(files)
 	$(CC) -o $(BD)/$@ -I$(ID) $^

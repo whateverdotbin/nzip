@@ -239,22 +239,22 @@ enum DeflateBtype {
  *  @read_len: How much to read from __src for one compressed operation;
  *  @btype: Deflate block type;
  * 
- *  @gzip_crc32: CRC32 for input data;
- *  @gzip_sz: Input data total size in bytes;
+ *  @nzip_crc32: CRC32 for input data;
+ *  @nzip_sz: Input data total size in bytes;
  */
-struct gzip_ctx {
+struct nzip_ctx {
     size_t src_lo;
     bool is_last;
     FILE *dst;
     FILE *__src_stdin;
     uint8_t *__src;
-    size_t (*fill_src)(struct gzip_ctx *ctx);
+    size_t (*fill_src)(struct nzip_ctx *ctx);
     int read_len;
     int src_left;
     enum DeflateBtype btype;
     
-    uint32_t gzip_sz;
-    uint32_t gzip_crc32;
+    uint32_t nzip_sz;
+    uint32_t nzip_crc32;
 };
 /**
  *  Holds buffer with bits for compressed encoding schemes
@@ -418,17 +418,17 @@ static void hwin_init(HuffmanWindow *hwin, FILE *dst)
 //#                      SOURCE OPS                               #
 //-----------------------------------------------------------------
 
-static uint8_t src_get(struct gzip_ctx *ctx)
+static uint8_t src_get(struct nzip_ctx *ctx)
 {
     return (uint8_t)ctx->__src[ctx->src_lo];
 }
 
-static uint8_t *src_get_ptr(struct gzip_ctx *ctx)
+static uint8_t *src_get_ptr(struct nzip_ctx *ctx)
 {
     return (uint8_t *)(ctx->__src + ctx->src_lo);
 }
 
-static bool src_lookahead_at(struct gzip_ctx *ctx, uint8_t *container, int pos)
+static bool src_lookahead_at(struct nzip_ctx *ctx, uint8_t *container, int pos)
 {
     if(ctx->src_left - pos < 0)
         return false;
@@ -436,12 +436,12 @@ static bool src_lookahead_at(struct gzip_ctx *ctx, uint8_t *container, int pos)
     return true;
 }
 
-static bool src_lookahead(struct gzip_ctx *ctx, uint8_t *container)
+static bool src_lookahead(struct nzip_ctx *ctx, uint8_t *container)
 {
     return src_lookahead_at(ctx, container, 1);
 };
 
-static bool src_advance(struct gzip_ctx *ctx)
+static bool src_advance(struct nzip_ctx *ctx)
 {
     if(ctx->src_left <= 0)
         return false;
@@ -450,7 +450,7 @@ static bool src_advance(struct gzip_ctx *ctx)
     return true;
 }
 
-static bool src_advance_at(struct gzip_ctx *ctx, int num)
+static bool src_advance_at(struct nzip_ctx *ctx, int num)
 {
     if(num > ctx->src_left)
         return false;
@@ -462,7 +462,7 @@ static bool src_advance_at(struct gzip_ctx *ctx, int num)
 }
 
 /* Pick the next character */
-static bool src_pick(struct gzip_ctx *ctx, uint8_t *container)
+static bool src_pick(struct nzip_ctx *ctx, uint8_t *container)
 {
     if(src_advance(ctx)){
         *container = src_get(ctx);
@@ -472,14 +472,14 @@ static bool src_pick(struct gzip_ctx *ctx, uint8_t *container)
 }
 
 /* Get the current character and advance is possible */
-static bool src_get_adv(struct gzip_ctx *ctx, uint8_t *container)
+static bool src_get_adv(struct nzip_ctx *ctx, uint8_t *container)
 {
     *container = src_get(ctx);
     return src_advance(ctx);
 }
 
 
-static size_t src_write_subset(struct gzip_ctx *ctx, size_t size)
+static size_t src_write_subset(struct nzip_ctx *ctx, size_t size)
 {
     int to_write;
 
@@ -494,8 +494,8 @@ static size_t src_write_subset(struct gzip_ctx *ctx, size_t size)
 
     fwrite(ctx->__src, to_write, 1, ctx->dst);
     
-    ctx->gzip_crc32 = update_crc(ctx->gzip_crc32, src_get_ptr(ctx), to_write);
-    ctx->gzip_sz += to_write;
+    ctx->nzip_crc32 = update_crc(ctx->nzip_crc32, src_get_ptr(ctx), to_write);
+    ctx->nzip_sz += to_write;
     ctx->src_lo += to_write;
     ctx->src_left -= to_write;
 
@@ -503,14 +503,14 @@ static size_t src_write_subset(struct gzip_ctx *ctx, size_t size)
 }
 
 /* Read another chunk from argv[1] */
-static size_t src_fill_str(struct gzip_ctx *ctx)
+static size_t src_fill_str(struct nzip_ctx *ctx)
 {
     ctx->src_left = strnlen((uint8_t *)ctx->__src + ctx->src_lo, ctx->read_len);
     return ctx->src_left;
 }
 
 /* Read from stdin */
-static size_t src_fill_stdin(struct gzip_ctx *ctx)
+static size_t src_fill_stdin(struct nzip_ctx *ctx)
 {
     ctx->src_left = fread(ctx->__src, 1, ctx->read_len, ctx->__src_stdin);
     ctx->src_lo = 0;
@@ -525,7 +525,7 @@ static size_t src_fill_stdin(struct gzip_ctx *ctx)
  *  |    |  LEN  | NLEN  |... LEN bytes of literal data...|
  *  +----+---+---+---+---+================================+
  */
-static int deflate_uncompressed(struct gzip_ctx *ctx)
+static int deflate_uncompressed(struct nzip_ctx *ctx)
 {
     uint16_t stream_len_flipped, stream_len_conv;
     
@@ -550,7 +550,7 @@ static int deflate_uncompressed(struct gzip_ctx *ctx)
  *  On success returns true and stores distance and length into provided variables
  *  On failure returns 0.
  */
-static bool find_cl_pair(struct gzip_ctx *ctx, struct sliding_window *sw, int *distance, int *length)
+static bool find_cl_pair(struct nzip_ctx *ctx, struct sliding_window *sw, int *distance, int *length)
 {
     static uint8_t subset[DEFLATE_MAX_LEN];
     memset(subset, 0, sizeof(subset));
@@ -598,7 +598,7 @@ static bool find_cl_pair(struct gzip_ctx *ctx, struct sliding_window *sw, int *d
     return false;
 }
 
-static int deflate_fixed_backtracking(struct gzip_ctx *ctx)
+static int deflate_fixed_backtracking(struct nzip_ctx *ctx)
 {
     int stream_len;
     int distance, length;
@@ -631,8 +631,8 @@ static int deflate_fixed_backtracking(struct gzip_ctx *ctx)
                 }
                 cur_char_ptr = src_get_ptr(ctx);
                 sw_add_subset(&sw, cur_char_ptr, length);
-                ctx->gzip_crc32 = update_crc(ctx->gzip_crc32, cur_char_ptr, length);
-                ctx->gzip_sz += length;
+                ctx->nzip_crc32 = update_crc(ctx->nzip_crc32, cur_char_ptr, length);
+                ctx->nzip_sz += length;
                 if(!src_advance_at(ctx, length)){
                     fprintf(stderr, "%s: [ABORTING] Was not able to advance %d chars.\nSource left: %d\n", 
                         __func__, length, ctx->src_left);
@@ -646,8 +646,8 @@ static int deflate_fixed_backtracking(struct gzip_ctx *ctx)
                     break;
                 sw_add_entry(&sw, cur_char);
                 hwin_add_hcode(&hw_buffer, &fixed_table[cur_char]);
-                ctx->gzip_crc32 = update_crc(ctx->gzip_crc32, &cur_char, 1);
-                ctx->gzip_sz += 1;
+                ctx->nzip_crc32 = update_crc(ctx->nzip_crc32, &cur_char, 1);
+                ctx->nzip_sz += 1;
             }
         }
         hwin_add_hcode(&hw_buffer, &fixed_table[EOB]);
@@ -656,7 +656,7 @@ static int deflate_fixed_backtracking(struct gzip_ctx *ctx)
     return 0;
 };
 
-static int deflate(struct gzip_ctx *ctx)
+static int deflate(struct nzip_ctx *ctx)
 {
     switch(ctx->btype){
     case DFLT_UNC:
@@ -669,16 +669,16 @@ static int deflate(struct gzip_ctx *ctx)
     }
 }
 
-static void pack_ftr(struct gzip_ctx *ctx)
+static void pack_ftr(struct nzip_ctx *ctx)
 {
-    ctx->gzip_crc32 = convert_int32(ctx->gzip_crc32);
-    ctx->gzip_sz = convert_int32(ctx->gzip_sz);
-    fwrite(&ctx->gzip_crc32, 4, 1, ctx->dst);
-    fwrite(&ctx->gzip_sz, 4, 1, ctx->dst);
+    ctx->nzip_crc32 = convert_int32(ctx->nzip_crc32);
+    ctx->nzip_sz = convert_int32(ctx->nzip_sz);
+    fwrite(&ctx->nzip_crc32, 4, 1, ctx->dst);
+    fwrite(&ctx->nzip_sz, 4, 1, ctx->dst);
 }
 
 /* TODO: add support for flags (Do I really need it?) */
-static void pack_hdr(struct gzip_ctx *ctx)
+static void pack_hdr(struct nzip_ctx *ctx)
 {
     static uint8_t ID1 = 0x1F;
     static uint8_t ID2 = 0x8B;
@@ -710,7 +710,7 @@ static void pack_hdr(struct gzip_ctx *ctx)
 /* TODO: add cmd line parser */
 int main(int argc, char *argv[])
 {
-    struct gzip_ctx ctx;
+    struct nzip_ctx ctx;
 
     if(argc <= 1){
         fprintf(stderr, "destination file should be provided\n");
@@ -740,10 +740,10 @@ int main(int argc, char *argv[])
 
     ctx.is_last = false;
     ctx.src_lo = 0;
-    ctx.gzip_sz = 0;
+    ctx.nzip_sz = 0;
     ctx.btype = DFLT_FIXED;
     ctx.src_left = ctx.read_len;
-    ctx.gzip_crc32 = 0;
+    ctx.nzip_crc32 = 0;
 
     pack_hdr(&ctx);
     deflate(&ctx);
