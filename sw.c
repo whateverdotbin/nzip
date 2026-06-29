@@ -61,7 +61,7 @@ int sw_find_subset(struct sliding_window *sw, uint8_t *subset, size_t len)
         return 0;
 
     if(sw->is_overlap)
-        stop = (sw->pos + 1) & (SLIDING_WINDOW_SZ - 1);
+        stop = sw->pos;
 
     if(sw->pos == 0)
         walker = SLIDING_WINDOW_SZ - 1;
@@ -88,7 +88,7 @@ int sw_find_subset(struct sliding_window *sw, uint8_t *subset, size_t len)
         }
 
         if(walker == 0)
-            walker == SLIDING_WINDOW_SZ - 1;
+            walker = SLIDING_WINDOW_SZ - 1;
         else
             walker--;
         acc++;

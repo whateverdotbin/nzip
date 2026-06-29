@@ -564,7 +564,6 @@ static bool find_cl_pair(struct gzip_ctx *ctx, struct sliding_window *sw, int *d
     subset[subset_inx] = cur_char;
     
     while(subset_inx < DEFLATE_MAX_LEN && subset_inx < ctx->src_left){
-
         subset_inx++;
         if(!src_lookahead_at(ctx, &cur_char, subset_inx))
             break;
@@ -625,7 +624,6 @@ static int deflate_fixed_backtracking(struct gzip_ctx *ctx)
 
         while(ctx->src_left){
             if(find_cl_pair(ctx, &sw, &distance, &length)){
-                printf("add pair\n");
                 if(hwin_add_dlen(&hw_buffer, distance, length) < 0){
                     fprintf(stderr, "%s: distance: %d\tlength: %d\tIs not valid. Avorting\n", 
                         __func__, distance, length);
@@ -640,7 +638,7 @@ static int deflate_fixed_backtracking(struct gzip_ctx *ctx)
                         __func__, length, ctx->src_left);
                     exit(EXIT_FAILURE);
                 }
-                printf("%s: [DEBUG]: adding subset with len %d: ", __func__, length);
+                printf("%s: [DEBUG]: adding subset with <%d, %d>: ", __func__, length, distance);
                 fwrite(cur_char_ptr, length, 1, stdout);
                 putchar('\n');
             } else {
@@ -727,7 +725,7 @@ int main(int argc, char *argv[])
 
     if(argc == 2){
         ctx.__src_stdin = stdin;
-        ctx.read_len = 16384;
+        ctx.read_len = 32768;
         ctx.fill_src = src_fill_stdin;
         ctx.__src = malloc(ctx.read_len);
         printf("STDIN mode\n");
