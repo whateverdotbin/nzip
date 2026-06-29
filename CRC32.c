@@ -31,7 +31,7 @@ static void make_crc_table(void)
    crc() routine below). */
 
  unsigned long update_crc(unsigned long crc,
-                      unsigned char *buf, int len)
+                      uint8_t *buf, int len)
       {
         unsigned long c = crc ^ 0xffffffffL;
         int n;
@@ -45,7 +45,7 @@ static void make_crc_table(void)
       }
 
       /* Return the CRC of the bytes buf[0..len-1]. */
-unsigned long crc(unsigned char *buf, int len)
+unsigned long crc(uint8_t *buf, int len)
 {
   return update_crc(0L, buf, len);
 }

@@ -15,6 +15,7 @@ struct sliding_window {
 int sw_find_subset(struct sliding_window *sw, uint8_t *subset, size_t len);
 int sw_find_entry(struct sliding_window *sw, uint8_t entry);
 void sw_add_entry(struct sliding_window *sw, uint8_t entry);
+void sw_add_subset(struct sliding_window *sw, uint8_t *subset, size_t len);
 void sw_init(struct sliding_window *sw);
 
 #endif //SLIDING_WINDOW_H

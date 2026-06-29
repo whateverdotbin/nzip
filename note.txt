@@ -1,0 +1,166 @@
+How to implement backtracking?
+
+Encoded data blocks int the "DEFLATE" format consist of sequences of symbols
+drawn from 2 distinct alphabets
+
+Alphabets:
+    1) Literal bytes (0...255)
+    2) <length, backward distance> pair
+
+length    has range [3...258]
+distance  has range [1...32768]
+
+Literals and length are merged inside a single alphabet where:
+    1) [0...255] indicates a literal
+    2) 256 indicates EOB marker
+    3) [257...285] represent length code
+
+You may see that in a merged alphabet (literals + length) we only have
+29 bits regarding to the length. But length has range up to 258.
+Thats were the intentions. 
+For smaller length we use smaller number of addition bits.
+
+>>>
+                 Extra               Extra               Extra
+            Code Bits Length(s) Code Bits Lengths   Code Bits Length(s)
+            ---- ---- ------     ---- ---- -------   ---- ---- -------
+             257   0     3       267   1   15,16     277   4   67-82
+             258   0     4       268   1   17,18     278   4   83-98
+             259   0     5       269   2   19-22     279   4   99-114
+             260   0     6       270   2   23-26     280   4  115-130
+             261   0     7       271   2   27-30     281   5  131-162
+             262   0     8       272   2   31-34     282   5  163-194
+             263   0     9       273   3   35-42     283   5  195-226
+             264   0    10       274   3   43-50     284   5  227-257
+             265   1  11,12      275   3   51-58     285   0    258
+             266   1  13,14      276   3   59-66
+>>>
+For example lets say we have a code 263.
+It means that:
+    1) We have a <length, distance> pair
+    2) The length is 9.
+
+Another example with a code 274.
+It means that:
+    1) We also have a <length, distance> pair
+    2) And the length is in a range between (35-42)
+    3) Now we have an addition step to store the actual value between(35-42)
+
+For the simpilicity you can treat 35-42 as an array offset[8] where: 
+    1) offset[0] is 35
+    2) offset[7] is 42
+You HAVE to provide additional 3 bits to select an offset.
+
+Right after the length specifier we need to store the distance
+
+>>>
+                  Extra           Extra               Extra
+             Code Bits Dist  Code Bits   Dist     Code Bits Distance
+             ---- ---- ----  ---- ----  ------    ---- ---- --------
+               0   0    1     10   4     33-48    20    9   1025-1536
+               1   0    2     11   4     49-64    21    9   1537-2048
+               2   0    3     12   5     65-96    22   10   2049-3072
+               3   0    4     13   5     97-128   23   10   3073-4096
+               4   1   5,6    14   6    129-192   24   11   4097-6144
+               5   1   7,8    15   6    193-256   25   11   6145-8192
+               6   2   9-12   16   7    257-384   26   12  8193-12288
+               7   2  13-16   17   7    385-512   27   12 12289-16384
+               8   3  17-24   18   8    513-768   28   13 16385-24576
+               9   3  25-32   19   8   769-1024   29   13 24577-32768
+>>>
+The Idea is the same so I won't duplicate myself.
+
+
+To evaluate a bit-sequence for <30(len), 1488(dist)> pair the algorith is:
+
+1) Get the length code from the merged table
+    271 9 bits
+2) If the length code has bits in the offset -> evaluate and add them.
+    271 + 3(0b11) 2 bits
+3) Get the distance code from distance table
+    20 5 bits
+4) Is the distance code has bits in the offset -> evaluate and add them.
+    463(0b111001111) 9 bits
+
+Total value will be 100001111 + 011 + 10100 + 111001111 = 25 bits
+24 bits keep that in mind! Sometimes in is the best option to put as it is.
+
+
+How to implement sliding window:
+1) Circular buffer with the ability to move back and forth
+2) Pick a value. Traverse back in time to find the exact value.
+IF MATCH OCCURS
+3) GOTO STEP 1
+IF MATCH DOES NOT OCCUR
+3) Evaluate the bit size and store as <len, dist> code. Otherwise reject and store
+as a literal
+
+
+
+
+
+
+TODO API for traversing the source data stream:
+
+1) Data should be arbitrary size
+2) Source can be stdin or passed through cmd arguments
+3) Data should be proccessed with fixed size chunks.
+
+Functions to implement:
+---------------------------------------
+* src_lookahead
+
+        DESCRIPTION
+        Lookahead for the next character.
+
+        RETURN
+        next uint8_t or error?
+---------------------------------------
+* src_lookahead_at
+
+        DESCRIPTION
+        Lookahead next N characters
+
+        RETURN
+        True if applicable. Otherwise False
+--------------------------------------
+* src_get
+
+        DESCRIPTION
+        Get current character
+
+        RETURN
+        uint8_t
+--------------------------------------
+* src_advance
+
+        DESCRIPTION
+        Move src_lo pointer up
+
+        RETURN
+        True if applicable. Otherwise False
+--------------------------------------
+* src_pick
+
+        DESCRIPTION
+        Pick the next value if possible and move src_lo
+
+        RETURN
+        next char or error
+--------------------------------------
+* src_fill
+
+        DESCRIPTION
+        Fill source with input stream
+
+        RETURN
+        __src length
+--------------------------------------
+* src_write_subset
+
+        DESCRIPTION
+        Write N bytes from source to destination file. Applicable only to argv[1] mode
+
+        RETURN
+        number of bytes to write
+--------------------------------------

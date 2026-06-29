@@ -1,21 +1,14 @@
+#define SW_DEBUG 0
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 
 #include "sw.h"
 
-#define SW_DEBUG 0
-
-struct sliding_window {
-    uint16_t pos;
-    #define SLIDING_WINDOW_SZ 32768
-    uint8_t buffer[SLIDING_WINDOW_SZ];
-    /* optimisation flag */
-    bool is_overlap;
-};
-
 void sw_init(struct sliding_window *sw)
 {
+    memset(sw->buffer, 0, sizeof(sw->buffer));
     sw->pos = 0;
     sw->is_overlap = false;
 }
@@ -26,6 +19,13 @@ void sw_add_entry(struct sliding_window *sw, uint8_t entry)
     sw->pos = (sw->pos + 1) & (SLIDING_WINDOW_SZ - 1);
     if(sw->pos == 0)
         sw->is_overlap = true;
+}
+
+void sw_add_subset(struct sliding_window *sw, uint8_t *subset, size_t len)
+{
+    for(int i = 0; i < len; i++){
+        sw_add_entry(sw, subset[i]);
+    }
 }
 
 int sw_find_entry(struct sliding_window *sw, uint8_t entry)
@@ -45,14 +45,14 @@ int sw_find_entry(struct sliding_window *sw, uint8_t entry)
 /**
  *  Find the subset in a sliding window.
  * 
- *  Function should return distance to the nearest subset.
- *  Traverse should be done in reverse order (right most closest to sw->pos)
+ *  [X] Function should return distance to the nearest subset.
+ *  [X] Traverse should be done in reverse order
  */
 int sw_find_subset(struct sliding_window *sw, uint8_t *subset, size_t len)
 {
     int stop = 0;
     int walker;
-    int acc = 0;
+    int acc = 1;
 
     uint8_t byte;
     int subset_inx;
@@ -69,16 +69,17 @@ int sw_find_subset(struct sliding_window *sw, uint8_t *subset, size_t len)
         walker = sw->pos - 1;
     subset_inx = len - 1;
 
+    #if SW_DEBUG != 0
     printf("Looking for subset: ");
     for(int i = 0; i < len; i++)
         putchar(subset[i]);
     putchar('\n');
+    #endif
 
     while(walker != stop){
         byte = subset[subset_inx];
         if(sw->buffer[walker] == byte){
             if(subset_inx == 0){
-                printf("Subset found\n");
                 return acc;
             }
             subset_inx--;
@@ -92,6 +93,10 @@ int sw_find_subset(struct sliding_window *sw, uint8_t *subset, size_t len)
             walker--;
         acc++;
     }
+
+    if(sw->buffer[walker] == subset[subset_inx] && subset_inx == 0)
+        return acc;
+    return 0;
 }
 
 

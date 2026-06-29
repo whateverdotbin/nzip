@@ -33,6 +33,7 @@
 #include <arpa/inet.h> /* For correct packing */
 
 #include "crc32.h"
+#include "sw.h"
 
 #define IS_LE (*(uint8_t *)&(uint16_t){1})
 #define IS_BE (!(IS_LE))
@@ -40,34 +41,159 @@
 #define READ_LEN_MAX_SZ (2 << 15)   /* 65536 */
 #define EOB 256
 #define FIXED_PREIX_TABLE_SZ    287
+#define DEFLATE_MAX_LEN         258
 
-#define FT_WINDOW_SZ        64
-#define FT_CRITICAL_ZONE    ((FT_WINDOW_SZ - 2) * 8)
 /* align on byte boundary */
 #define ALIGN_8(x)  ((x | 0x07) + 1)
 #define ALIGN_64(x)  ((x | 0x7F) + 1)
+
+
+static int reverse_bits(int value, int bits)
+{
+    int reverse_part = 0;
+    /* 
+        Safety against puting really large numbers.
+        Anyway I will not use values longer than 9 bits.
+    */
+    if(bits > 31)
+        bits = 31;
+    /*
+        110 10010   :210
+               ^     1(i) = 5(bits) - 1(i) = 4
+        REVERSE
+        110 01001   :201  
+    */
+    for(int i = 0; i < bits; i++)
+        reverse_part |= ((value & 1 << i) >> i) << (bits - i - 1);
+    reverse_part |= value & ~((1 << bits) - 1);
+    return reverse_part;
+}
+
 /**
- *  CODE    BITS    RANGE_START     RANGE_END
+ *  Entry to the fixed prefix code table
+ *  
+ *  @code: Prefix code.
+ *  @bits: How much bits corresponds to prefix code.
  */
-static int length_code_table[29][4] = {
-    {257, 0, 3, 3}, {258, 0, 4, 4}, {259, 0, 5, 5}, {260, 0, 6, 6}, {261, 0, 7, 7},
-    {262, 0, 8, 8}, {263, 0, 9, 9}, {264, 0, 10, 10}, {265, 1, 11, 12}, {266, 1, 13, 14},
-    {267, 1, 15, 16}, {268, 1, 17, 18}, {269, 2, 19, 22}, {270, 2, 23, 26}, {271, 2, 27, 30},
-    {272, 2, 31, 34}, {273, 3, 35, 42}, {274, 3, 43, 50}, {275, 3, 51, 58}, {276, 3, 59, 66},
-    {277, 4, 67, 82}, {278, 4, 83, 98}, {279, 4, 99, 114}, {280, 4, 115, 130}, {281, 5, 131, 162},
-    {282, 5, 163, 194}, {283, 5, 195, 226}
-};
+typedef struct {
+    short code;
+    short bits;
+} HuffmanCode;
+
 /**
- *  CODE    BITS    RANGE_START     RANGE_END
+ *  Table with generated fixed huffman codes.
+ * 
+ *  Codes are very consecutive so I don't see a reason to polute
+ *  source code with 288 HuffmanCode definitions
  */
-static int dist_code_table[30][4] = {
-    {0, 0, 1, 1}, {1, 0, 2, 2}, {2, 0, 3, 3}, {3, 0, 4, 4}, {4, 1, 5, 6},
-    {5, 1, 7, 8}, {6, 2, 9, 12}, {7, 2, 13, 16}, {8, 3, 17, 24}, {9, 3, 25, 32},
-    {10, 4, 33, 48}, {11, 4, 49, 64}, {12, 5, 65, 96}, {13, 5, 97, 128}, {14, 6, 129, 192},
-    {15, 6, 193, 256}, {16, 7, 257, 384}, {17, 7, 385, 512}, {18, 8, 513, 768}, {19, 8, 769, 1024},
-    {20, 9, 1025, 1536}, {21, 9, 1537, 2048}, {22, 10, 2049, 3072}, {23, 10, 3073, 4096}, {24, 11, 4097, 6144},
-    {25, 11, 6145, 8192}, {26, 12, 8193, 12288}, {27, 12, 12289, 16384}, {28, 13, 16385, 24576}, {29, 13, 24577, 32768}
-};
+static HuffmanCode fixed_table[288];
+/*
+ *  Generates fixed code table (ALREADY REVERSED!!!).
+ *  This was done so it wil be easier to put them into the bit stream. 
+ *  
+ *  ORIGINAL codes:
+ * 
+ *  0 - 143     8   00110000  - 10111111
+ *  144 - 255   9   110010000 - 111111111 
+ *  256 - 279   7   0000000   - 0010111
+ *  280 - 287   8   11000000  - 11000111
+ */
+static void fixed_table_init(void)
+{
+    int inx = 0;
+
+    for(int i = 0, base = 48; i <= 143; i++){
+        fixed_table[inx++] = (HuffmanCode){reverse_bits(base + i, 8), 8};
+    }
+    for(int i = 0, base = 400; i <= 111; i++){
+        fixed_table[inx++] = (HuffmanCode){reverse_bits(base + i, 9), 9};
+    }
+    for(int i = 0, base = 0; i <= 23; i++){
+        fixed_table[inx++] = (HuffmanCode){reverse_bits(base + i, 7), 7};
+    }
+    for(int i = 0, base = 192; i <= 7; i++){
+        fixed_table[inx++] = (HuffmanCode){reverse_bits(base + i, 8), 8};
+    }
+}
+
+typedef struct {
+    int code;
+    int bits;
+    int start;
+    int end;
+} DlenCode;
+
+static const DlenCode *get_len_code(int length)
+{
+    DlenCode code;
+
+    static const DlenCode length_table[] = {
+        {257, 0, 3, 3}, {258, 0, 4, 4}, 
+        {259, 0, 5, 5}, {260, 0, 6, 6}, 
+        {261, 0, 7, 7}, {262, 0, 8, 8}, 
+        {263, 0, 9, 9}, {264, 0, 10, 10}, 
+        {265, 1, 11, 12}, {266, 1, 13, 14},
+        {267, 1, 15, 16}, {268, 1, 17, 18}, 
+        {269, 2, 19, 22}, {270, 2, 23, 26}, 
+        {271, 2, 27, 30}, {272, 2, 31, 34}, 
+        {273, 3, 35, 42}, {274, 3, 43, 50}, 
+        {275, 3, 51, 58}, {276, 3, 59, 66},
+        {277, 4, 67, 82}, {278, 4, 83, 98}, 
+        {279, 4, 99, 114}, {280, 4, 115, 130}, 
+        {281, 5, 131, 162}, {282, 5, 163, 194}, 
+        {283, 5, 195, 226}
+    };
+
+
+    if(length > 226 || length < 3)
+        return NULL;
+
+    for(int i = 0; i < sizeof(length_table) / sizeof(length_table[0]); i++){
+        code = length_table[i];
+        if(code.start <= length && code.end >= length)
+            return &length_table[i];
+    }
+
+    /* We should never be here */
+    return NULL;
+}
+
+static const DlenCode *get_dist_code(int distance)
+{
+    DlenCode code;
+
+    static const DlenCode distance_table[] = {
+        {0, 0, 1, 1}, {1, 0, 2, 2}, 
+        {2, 0, 3, 3}, {3, 0, 4, 4}, 
+        {4, 1, 5, 6}, {5, 1, 7, 8}, 
+        {6, 2, 9, 12}, {7, 2, 13, 16}, 
+        {8, 3, 17, 24}, {9, 3, 25, 32},
+        {10, 4, 33, 48}, {11, 4, 49, 64}, 
+        {12, 5, 65, 96}, {13, 5, 97, 128}, 
+        {14, 6, 129, 192}, {15, 6, 193, 256}, 
+        {16, 7, 257, 384}, {17, 7, 385, 512}, 
+        {18, 8, 513, 768}, {19, 8, 769, 1024},
+        {20, 9, 1025, 1536}, {21, 9, 1537, 2048}, 
+        {22, 10, 2049, 3072}, {23, 10, 3073, 4096}, 
+        {24, 11, 4097, 6144}, {25, 11, 6145, 8192}, 
+        {26, 12, 8193, 12288}, {27, 12, 12289, 16384}, 
+        {28, 13, 16385, 24576}, {29, 13, 24577, 32768}
+    };
+
+
+    if(distance > 32768 || distance < 1)
+        return NULL;
+
+    for(int i = 0; i < sizeof(distance_table) / sizeof(distance_table[0]); i++){
+        code = distance_table[i];
+        if(code.start <= distance && code.end >= distance)
+            return &distance_table[i];
+    }
+
+    /* We should never be here */
+    return NULL;
+}
+
 
 enum OsIdent {
     OS_FAT,
@@ -94,31 +220,6 @@ enum DeflateBtype {
     DFLT_RESERVED,  /* Reserved */    
 };
 /**
- *  Entry to the fixed prefix code table
- *  
- *  @code: Prefix code.
- *  @bits: How much bits corrend to prefix code.
- */
-typedef struct {
-    short code;
-    short bits;
-} fixed_table_ent_t;
-/**
- *  Sliding Window for fixed code compression
- * 
- *  How It Works:
- *  1)  Read byte from source.
- *  2)  Add it to sliding window.
- *  3)  Use to backtracking.
- */
-struct sliding_window {
-    uint16_t pos;
-    #define SLIDING_WINDOW_SZ 32768
-    uint8_t buffer[SLIDING_WINDOW_SZ];
-    /* optimisation flag */
-    bool is_overlap;
-};
-/**
  *  Context struct with frequenly used properties which are shared between functions
  * 
  *  @src_lo: Where we are inside __src;
@@ -126,7 +227,7 @@ struct sliding_window {
  *  @is_last: Is last DEFLATE chunk;
  *  @dst: Target's file descriptor;
  *  @__src_stdin: Source file descriptor. NULL is string mode is set;
- *  @__src: Source data. If string mode is set = argv. Otherwise stores data read from __src_stdin;
+ *  @__src: Source data to work with. If input stream is stdin you should copy data from __src_stdin to __src
  *  
  *  Function for filling source data.
  *
@@ -137,89 +238,26 @@ struct sliding_window {
  *  @fill_src: ^^
  *  @read_len: How much to read from __src for one compressed operation;
  *  @btype: Deflate block type;
- *  @crc: __src's CRC32;
- *  @src_sz: __src's total len;
+ * 
+ *  @gzip_crc32: CRC32 for input data;
+ *  @gzip_sz: Input data total size in bytes;
  */
 struct gzip_ctx {
     size_t src_lo;
-    size_t src_sz;
     bool is_last;
     FILE *dst;
     FILE *__src_stdin;
-    char *__src;
+    uint8_t *__src;
     size_t (*fill_src)(struct gzip_ctx *ctx);
     int read_len;
-    size_t src_left;
-    struct sliding_window sw;
+    int src_left;
     enum DeflateBtype btype;
-    uint32_t crc32;
+    
+    uint32_t gzip_sz;
+    uint32_t gzip_crc32;
 };
-
-static void sw_init(struct sliding_window *sw)
-{
-    sw->pos = 0;
-    sw->is_overlap = false;
-}
-
-static void sw_add_entry(struct sliding_window *sw, uint8_t entry)
-{
-    sw->buffer[sw->pos] = entry;
-    sw->pos = (sw->pos + 1) & (SLIDING_WINDOW_SZ - 1);
-    if(sw->pos == 0)
-        sw->is_overlap = true;
-}
-
-static int sw_find_entry(struct sliding_window *sw, uint8_t entry)
-{
-    int walker = 0;
-
-    if(sw->is_overlap)
-        walker = (sw->pos + 1) & (SLIDING_WINDOW_SZ - 1);
-
-    for(int i = sw->pos; i != walker; i = ((i + 1) & (SLIDING_WINDOW_SZ - 1))){
-        if(sw->buffer[i] == entry){
-            printf("find entry;\n");
-            return 1;
-        }
-    }
-
-    printf("entry not find\n");
-    return 0;
-}
-
-static uint16_t convert_short(uint16_t byte_short)
-{
-    if(IS_BE)
-        return ntohs(byte_short);
-    return byte_short;
-}
-
-static uint32_t convert_int(uint32_t byte_int)
-{
-    if(IS_BE)
-        return ntohl(byte_int);
-    return byte_int;
-}
-
-static char *get_src(struct gzip_ctx *ctx)
-{
-    return ctx->__src + ctx->src_lo;
-}
-
-static size_t fill_src_str(struct gzip_ctx *ctx)
-{
-    ctx->src_left = strnlen((char *)ctx->__src + ctx->src_lo, ctx->read_len);
-    return ctx->src_left;
-}
-
-static size_t fill_src_stdin(struct gzip_ctx *ctx)
-{
-    ctx->src_left = fread(ctx->__src, 1, ctx->read_len, ctx->__src_stdin);
-    ctx->src_lo = 0;
-    return ctx->src_left;
-}
 /**
- *  Holds buffer with bits for fixed table compression.
+ *  Holds buffer with bits for compressed encoding schemes
  *  
  *  Basically it works as:
  *      1) Recieves source code
@@ -231,15 +269,116 @@ static size_t fill_src_stdin(struct gzip_ctx *ctx)
  *  @critical_zone: Last acceptable bit before flush
  *  @bit_lo:        Current bit position inside buffer
  *  @flush:         Flush function
- *  @ctx:           gzip context
+ *  @dst:           Where to flush
  */
-struct ft_window {
-    uint8_t window[FT_WINDOW_SZ];
+typedef struct HuffmanWindow{
+#define HWIN_WINDOW_SZ        64
+#define HWIN_CRITICAL_ZONE    ((HWIN_WINDOW_SZ - 2) * 8)
+    uint8_t window[HWIN_WINDOW_SZ];
     int critical_zone;
     int bit_lo;
-    void (*flush)(FILE *dst, struct ft_window *ftw, bool is_last);
-    struct gzip_ctx *ctx;
+    void (*flush)(FILE *dst, struct HuffmanWindow *hwin, bool is_last);
+    FILE *dst;
+} HuffmanWindow;
+//-----------------------------------------------------------------
+//#                      TOOLS OPS                               #
+//-----------------------------------------------------------------
+static uint16_t convert_int16(uint16_t byte_short)
+{
+    if(IS_BE)
+        return ntohs(byte_short);
+    return byte_short;
+}
+
+static uint32_t convert_int32(uint32_t byte_int)
+{
+    if(IS_BE)
+        return ntohl(byte_int);
+    return byte_int;
+}
+
+
+static inline void __add_bit(uint8_t *base, bool bit, int pos)
+{
+    if(bit)
+        base[pos / 8] |= 1 << pos % 8;
+    else
+        base[pos / 8] &= ~(1 << pos % 8);
+}
+
+static void __add_hcode(HuffmanWindow *hwin, HuffmanCode *hcode)
+{
+    /* Unfortunately this can't be optimized( */
+    for(int i = 0; i < hcode->bits; i++){
+        __add_bit(hwin->window, hcode->code & 1 << i, hwin->bit_lo++);
+    }
+}
+/** 
+ *  Same as add_bit but returns number of bits and adds additional critical zone check.
+ */
+static void hwin_add_bit(HuffmanWindow *hwin, bool bit)
+{
+    if(hwin->bit_lo >= hwin->critical_zone)
+        hwin->flush(hwin->dst, hwin, 0);
+
+    __add_bit(hwin->window, bit, hwin->bit_lo++);
 };
+/** 
+ *  Same as __add_fte but adds additional critical zone check and flushes buffer.
+ */
+static void hwin_add_hcode(HuffmanWindow *hwin, HuffmanCode *hcode)
+{
+    if(hwin->bit_lo >= hwin->critical_zone){
+        hwin->flush(hwin->dst, hwin, 0);
+    }
+    __add_hcode(hwin, hcode);
+}
+
+/**
+ *  Generates and adds bit sequence for the <len, distance> pair.
+ * 
+ *  Sequence is stored as:
+ *      <length> + <length offset> + <distance> + <distance offset>
+ */
+static int hwin_add_dlen(HuffmanWindow *hwin, int distance, int length)
+{
+    const DlenCode *dcode, *lcode;
+    int dist_ofs, len_ofs;
+    HuffmanCode *len_code, dist_code, len_ofs_code, dist_ofs_code;
+
+    dcode = get_dist_code(distance);
+    lcode = get_len_code(length);
+
+    /* In 99.9999% You should not reach here */
+    if(!dcode || !lcode){
+        return -EINVAL;
+    }
+    
+    dist_ofs = distance - dcode->start;
+    len_ofs = length - lcode->start;
+
+    len_code = &fixed_table[lcode->code];
+    hwin_add_hcode(hwin, len_code);
+
+    if(lcode->bits){
+        len_ofs_code.bits = lcode->bits;
+        len_ofs_code.code = len_ofs;
+        hwin_add_hcode(hwin, &len_ofs_code);
+    }
+
+    dist_code.code = reverse_bits(dcode->code, 5);
+    dist_code.bits = 5;
+    hwin_add_hcode(hwin, &dist_code);
+
+    if(dcode->bits){
+        dist_ofs_code.bits = dcode->bits;
+        dist_ofs_code.code = dist_ofs;
+        hwin_add_hcode(hwin, &dist_ofs_code);
+    }
+
+    return true;
+}
+
 /**
  *  Flush bits buffer to destination file.
  * 
@@ -247,40 +386,297 @@ struct ft_window {
  *  @ftw: Window with bits to flush
  *  @is_last: Is last window during encryption? Used for flushing buffer with trailing zeroes because block is byte aligned
  */
-static void flush_window(FILE *dst, struct ft_window *ftw, bool is_last)
+static void flush_window(FILE *dst, HuffmanWindow *hwin, bool is_last)
 {
-    if(is_last && ftw->bit_lo % 8){
-        ftw->window[ftw->bit_lo / 8] &= (1 << ftw->bit_lo % 8) - 1;
-        ftw->bit_lo = ALIGN_8(ftw->bit_lo);
+    if(is_last && hwin->bit_lo % 8){
+        hwin->window[hwin->bit_lo / 8] &= (1 << hwin->bit_lo % 8) - 1;
+        hwin->bit_lo = ALIGN_8(hwin->bit_lo);
     }
 
-    if(ftw->bit_lo < 8)
+    if(hwin->bit_lo < 8)
         return;
 
 
     int to_cpy, cur_byte;
     
-    cur_byte = ftw->bit_lo / 8;
-    to_cpy = FT_WINDOW_SZ - cur_byte;
-    fwrite(ftw->window, cur_byte, 1, dst);
-    memcpy(ftw->window, ftw->window + cur_byte, to_cpy);
-    ftw->bit_lo %= 8;
+    cur_byte = hwin->bit_lo / 8;
+    to_cpy = HWIN_WINDOW_SZ - cur_byte;
+    fwrite(hwin->window, cur_byte, 1, dst);
+    memcpy(hwin->window, hwin->window + cur_byte, to_cpy);
+    hwin->bit_lo %= 8;
 }
 
-static void init_ftw(struct ft_window *ftw, struct gzip_ctx *ctx)
+static void hwin_init(HuffmanWindow *hwin, FILE *dst)
 {
-    memset(ftw->window, 0, FT_WINDOW_SZ);
-    ftw->critical_zone = FT_CRITICAL_ZONE;
-    ftw->bit_lo = 0;
-    ftw->flush = flush_window;
-    ftw->ctx = ctx;
+    memset(hwin->window, 0, HWIN_WINDOW_SZ);
+    hwin->critical_zone = HWIN_CRITICAL_ZONE;
+    hwin->bit_lo = 0;
+    hwin->flush = flush_window;
+    hwin->dst = dst;
+}
+//-----------------------------------------------------------------
+//#                      SOURCE OPS                               #
+//-----------------------------------------------------------------
+
+static uint8_t src_get(struct gzip_ctx *ctx)
+{
+    return (uint8_t)ctx->__src[ctx->src_lo];
 }
 
-static fixed_table_ent_t *ft_entry_get(fixed_table_ent_t *table, int inx)
+static uint8_t *src_get_ptr(struct gzip_ctx *ctx)
 {
-    if(inx < 0 || inx >= FIXED_PREIX_TABLE_SZ)
-        return (void *)-EINVAL;
-    return &table[inx];
+    return (uint8_t *)(ctx->__src + ctx->src_lo);
+}
+
+static bool src_lookahead_at(struct gzip_ctx *ctx, uint8_t *container, int pos)
+{
+    if(ctx->src_left - pos < 0)
+        return false;
+    *container = (uint8_t)ctx->__src[ctx->src_lo + pos];
+    return true;
+}
+
+static bool src_lookahead(struct gzip_ctx *ctx, uint8_t *container)
+{
+    return src_lookahead_at(ctx, container, 1);
+};
+
+static bool src_advance(struct gzip_ctx *ctx)
+{
+    if(ctx->src_left <= 0)
+        return false;
+    ctx->src_left--;
+    ctx->src_lo++;
+    return true;
+}
+
+static bool src_advance_at(struct gzip_ctx *ctx, int num)
+{
+    if(num > ctx->src_left)
+        return false;
+    
+    for(int i = 0; i < num; i++)
+        src_advance(ctx);
+
+    return true;
+}
+
+/* Pick the next character */
+static bool src_pick(struct gzip_ctx *ctx, uint8_t *container)
+{
+    if(src_advance(ctx)){
+        *container = src_get(ctx);
+        return true;
+    }
+    return false;
+}
+
+/* Get the current character and advance is possible */
+static bool src_get_adv(struct gzip_ctx *ctx, uint8_t *container)
+{
+    *container = src_get(ctx);
+    return src_advance(ctx);
+}
+
+
+static size_t src_write_subset(struct gzip_ctx *ctx, size_t size)
+{
+    int to_write;
+
+    if(ctx->btype != DFLT_UNC){
+        fprintf(stderr, "%s: Only works for uncompressed mode. For fixed coding use functions from ftw family\n", __func__);
+        return -EINVAL;
+    }
+
+    to_write = size;
+    if(size > ctx->src_left)
+        to_write = ctx->src_left;
+
+    fwrite(ctx->__src, to_write, 1, ctx->dst);
+    
+    ctx->gzip_crc32 = update_crc(ctx->gzip_crc32, src_get_ptr(ctx), to_write);
+    ctx->gzip_sz += to_write;
+    ctx->src_lo += to_write;
+    ctx->src_left -= to_write;
+
+    return to_write;
+}
+
+/* Read another chunk from argv[1] */
+static size_t src_fill_str(struct gzip_ctx *ctx)
+{
+    ctx->src_left = strnlen((uint8_t *)ctx->__src + ctx->src_lo, ctx->read_len);
+    return ctx->src_left;
+}
+
+/* Read from stdin */
+static size_t src_fill_stdin(struct gzip_ctx *ctx)
+{
+    ctx->src_left = fread(ctx->__src, 1, ctx->read_len, ctx->__src_stdin);
+    ctx->src_lo = 0;
+    return ctx->src_left;
+}
+//-----------------------------------------------------------
+//#                        WHATEVER                         #
+//-----------------------------------------------------------
+/**
+ *  first byte = IS_LAST bit + BTYPE + 5 bit padding
+ *  +----+---+---+---+---+================================+
+ *  |    |  LEN  | NLEN  |... LEN bytes of literal data...|
+ *  +----+---+---+---+---+================================+
+ */
+static int deflate_uncompressed(struct gzip_ctx *ctx)
+{
+    uint16_t stream_len_flipped, stream_len_conv;
+    
+    while(!ctx->is_last){
+        /* stream len equals always ctx->src_left */
+        ctx->fill_src(ctx);
+        if(ctx->src_left < ctx->read_len)
+            ctx->is_last = true;
+        
+        stream_len_flipped = ~convert_int16(ctx->src_left);
+        stream_len_conv = convert_int16(ctx->src_left);
+        fwrite(&ctx->is_last, 1, 1, ctx->dst);
+        fwrite(&stream_len_conv, 2, 1, ctx->dst);
+        fwrite(&stream_len_flipped, 2, 1, ctx->dst);
+        src_write_subset(ctx, ctx->src_left);
+    }
+    return 0;
+};
+/**
+ *  Looks through lookahead chars and tries to find subset in a sliding window.
+ * 
+ *  On success returns true and stores distance and length into provided variables
+ *  On failure returns 0.
+ */
+static bool find_cl_pair(struct gzip_ctx *ctx, struct sliding_window *sw, int *distance, int *length)
+{
+    static uint8_t subset[DEFLATE_MAX_LEN];
+    memset(subset, 0, sizeof(subset));
+
+    int subset_inx = 0;
+    uint8_t cur_char;
+    /* To track previous sw_find_subset and current */
+    int tmp_distance1 = 0, tmp_distance2 = 0;
+
+    cur_char = src_get(ctx);
+    subset[subset_inx] = cur_char;
+    
+    while(subset_inx < DEFLATE_MAX_LEN && subset_inx < ctx->src_left){
+
+        subset_inx++;
+        if(!src_lookahead_at(ctx, &cur_char, subset_inx))
+            break;
+
+        subset[subset_inx] = cur_char;
+
+        if(subset_inx < 2)
+            continue;
+
+        /**
+         *  IF subset found --> grab next char and try again 
+         *  Otherwise return the distance
+         * */
+        tmp_distance1 = tmp_distance2;
+        tmp_distance2 = sw_find_subset(sw, subset, subset_inx + 1);
+        if(!tmp_distance2)
+            break;
+    }
+/**
+ *  Under diferent conditions we might break the loop
+ * 
+ *  1) We reached the end of src_left and can't lookahead anymore
+ *  2) We reached max possible len (258)
+ *  3) We found the widest subset
+ *  4) Or no subset at all. In that case we return 0
+ * */
+    if(subset_inx >= 3 && tmp_distance1 != 0){
+        *distance = tmp_distance1;
+        *length = subset_inx;
+        return true;
+    }
+    return false;
+}
+
+static int deflate_fixed_backtracking(struct gzip_ctx *ctx)
+{
+    int stream_len;
+    int distance, length;
+    struct sliding_window sw;
+    const DlenCode *dcode, *lcode;
+    bool is_last = false;
+    HuffmanWindow hw_buffer;
+    uint8_t cur_char, *cur_char_ptr;
+
+    sw_init(&sw);
+    fixed_table_init();
+    hwin_init(&hw_buffer, ctx->dst);
+
+    printf("%s: Entering\n", __func__);
+    while(!is_last){
+        ctx->fill_src(ctx);
+        if(ctx->src_left < ctx->read_len)
+            is_last = true;
+
+        hwin_add_bit(&hw_buffer, is_last);
+        hwin_add_bit(&hw_buffer, 1);
+        hwin_add_bit(&hw_buffer, 0);
+
+        while(ctx->src_left){
+            if(find_cl_pair(ctx, &sw, &distance, &length)){
+                printf("add pair\n");
+                if(hwin_add_dlen(&hw_buffer, distance, length) < 0){
+                    fprintf(stderr, "%s: distance: %d\tlength: %d\tIs not valid. Avorting\n", 
+                        __func__, distance, length);
+                    exit(EXIT_FAILURE);
+                }
+                cur_char_ptr = src_get_ptr(ctx);
+                sw_add_subset(&sw, cur_char_ptr, length);
+                ctx->gzip_crc32 = update_crc(ctx->gzip_crc32, cur_char_ptr, length);
+                ctx->gzip_sz += length;
+                if(!src_advance_at(ctx, length)){
+                    fprintf(stderr, "%s: [ABORTING] Was not able to advance %d chars.\nSource left: %d\n", 
+                        __func__, length, ctx->src_left);
+                    exit(EXIT_FAILURE);
+                }
+                printf("%s: [DEBUG]: adding subset with len %d: ", __func__, length);
+                fwrite(cur_char_ptr, length, 1, stdout);
+                putchar('\n');
+            } else {
+                if(!src_get_adv(ctx, &cur_char))
+                    break;
+                sw_add_entry(&sw, cur_char);
+                hwin_add_hcode(&hw_buffer, &fixed_table[cur_char]);
+                ctx->gzip_crc32 = update_crc(ctx->gzip_crc32, &cur_char, 1);
+                ctx->gzip_sz += 1;
+            }
+        }
+        hwin_add_hcode(&hw_buffer, &fixed_table[EOB]);
+    }
+    hw_buffer.flush(ctx->dst, &hw_buffer, 1);
+    return 0;
+};
+
+static int deflate(struct gzip_ctx *ctx)
+{
+    switch(ctx->btype){
+    case DFLT_UNC:
+        return deflate_uncompressed(ctx);
+     case DFLT_FIXED:
+        return deflate_fixed_backtracking(ctx);
+    default:
+        printf("unsupported deflate block type\n");
+        return -EINVAL;   
+    }
+}
+
+static void pack_ftr(struct gzip_ctx *ctx)
+{
+    ctx->gzip_crc32 = convert_int32(ctx->gzip_crc32);
+    ctx->gzip_sz = convert_int32(ctx->gzip_sz);
+    fwrite(&ctx->gzip_crc32, 4, 1, ctx->dst);
+    fwrite(&ctx->gzip_sz, 4, 1, ctx->dst);
 }
 
 /* TODO: add support for flags (Do I really need it?) */
@@ -312,237 +708,11 @@ static void pack_hdr(struct gzip_ctx *ctx)
 
     fwrite(buf, sizeof(buf), 1, ctx->dst);
 }
-/** 
- *  PRIVATE. use ftw_add_bit
- *  
- *  Add bit beginning from The LEAST significant.
- *  
- *  [ ][ ][ ][ ][ ][ ][ ][ ]
- *   ^ (bit 7)            ^ (bit 0)
- */
-static inline void __add_bit(uint8_t *base, bool bit, int pos)
-{
-    if(bit)
-        base[pos / 8] |= 1 << pos % 8;
-    else
-        base[pos / 8] &= ~(1 << pos % 8);
-}
-/** 
- *  PRIVATE. use ftw_add_fte
- *  
- *  Add fixed table entry to buffer 
- */
-static void __add_fte(struct ft_window *ftw, fixed_table_ent_t *fte)
-{
-    /* Unfortunately this can't be optimized( */
-    for(int i = 0; i < fte->bits; i++){
-        __add_bit(ftw->window, fte->code & 1 << i, ftw->bit_lo++);
-    }
-}
-/** 
- *  Same as add_bit but returns number of bits and adds additional critical zone check.
- */
-static void ftw_add_bit(struct ft_window *ftw, bool bit)
-{
-    if(ftw->bit_lo >= ftw->critical_zone)
-        ftw->flush(ftw->ctx->dst, ftw, 0);
-
-    __add_bit(ftw->window, bit, ftw->bit_lo++);
-};
-/** 
- *  Same as __add_fte but adds additional critical zone check and flushes buffer.
- */
-static void ftw_add_fte(struct ft_window *ftw, fixed_table_ent_t *fte)
-{
-    if(ftw->bit_lo >= ftw->critical_zone){
-        ftw->flush(ftw->ctx->dst, ftw, 0);
-    }
-    __add_fte(ftw, fte);
-}
-
-/**
- *  first byte = IS_LAST bit + BTYPE + 5 bit padding
- *  +----+---+---+---+---+================================+
- *  |    |  LEN  | NLEN  |... LEN bytes of literal data...|
- *  +----+---+---+---+---+================================+
- */
-static int deflate_uncompressed(struct gzip_ctx *ctx)
-{
-    uint16_t stream_len, stream_len_flipped, stream_len_conv;
-    
-
-    while(!ctx->is_last){
-        stream_len = ctx->fill_src(ctx);
-        stream_len_flipped = ~convert_short(stream_len);
-        if(stream_len < ctx->read_len)
-            ctx->is_last = true;
-        
-        stream_len_conv = convert_short(stream_len);
-        fwrite(&ctx->is_last, 1, 1, ctx->dst);
-        fwrite(&stream_len_conv, 2, 1, ctx->dst);
-        fwrite(&stream_len_flipped, 2, 1, ctx->dst);
-        fwrite(get_src(ctx), stream_len, 1, ctx->dst);
-        ctx->crc32 = update_crc(ctx->crc32, get_src(ctx), stream_len);
-        ctx->src_lo += stream_len;
-        ctx->src_sz += stream_len;
-    }
-    return 0;
-};
-
-static int reverse_bits(int value, int bits)
-{
-    int reverse_part = 0;
-
-    /* 
-        Safety against puting really large numbers.
-        Anyway I will not use values longer than 9 bits.
-    */
-    if(bits > 31)
-        bits = 31;
-
-    /*
-        110 10010   :210
-               ^     1(i) = 5(bits) - 1(i) = 4
-        REVERSE
-        110 01001   :201  
-    */
-    for(int i = 0; i < bits; i++)
-        reverse_part |= ((value & 1 << i) >> i) << (bits - i - 1);
-    reverse_part |= value & ~((1 << bits) - 1);
-    return reverse_part;
-}
-
-/**
- *  Generates fixed code table (ALREADY REVERSED!!!).
- *  
- *  Values in range 144-255 are 9 bit long, but they all begining from 1.
- *  Keep that in mind during retrieval.
- * 
- *  ORIGINAL codes:
- * 
- *  0 - 143     8   00110000  - 10111111
- *  144 - 255   9   110010000 - 111111111 
- *  256 - 279   7   0000000   - 0010111
- *  280 - 287   8   11000000  - 11000111
- */
-static void generate_fixed_table(fixed_table_ent_t *fixed_table)
-{
-    int inx = 0;
-
-    for(int i = 0, base = 48; i <= 143; i++){
-        fixed_table[inx++] = (fixed_table_ent_t){.bits = 8, .code = reverse_bits(base + i, 8)};
-    }
-    for(int i = 0, base = 400; i <= 111; i++){
-        fixed_table[inx++] = (fixed_table_ent_t){.bits = 9, .code = reverse_bits(base + i, 9)};
-    }
-    for(int i = 0, base = 0; i <= 23; i++){
-        fixed_table[inx++] = (fixed_table_ent_t){.bits = 7, .code = reverse_bits(base + i, 7)};
-    }
-    for(int i = 0, base = 192; i <= 7; i++){
-        fixed_table[inx++] = (fixed_table_ent_t){.bits = 8, .code = reverse_bits(base + i, 8)};
-    }
-}
-
-/** 
- *  TODO: add backtracking (Sliding Window)
- */
-static int deflate_fixed(struct gzip_ctx *ctx)
-{
-    int stream_len;
-    bool is_last = false;
-    struct ft_window buffer;
-    fixed_table_ent_t fixed_table[FIXED_PREIX_TABLE_SZ];
-    fixed_table_ent_t *entry;
-
-    init_ftw(&buffer, ctx);
-    generate_fixed_table(fixed_table);
-
-    while(!is_last){
-        stream_len = ctx->fill_src(ctx);
-        if(stream_len < ctx->read_len)
-            is_last = true;
-
-        ftw_add_bit(&buffer, is_last);
-        ftw_add_bit(&buffer, 1);
-        ftw_add_bit(&buffer, 0);
-
-        for(int i = 0; i < stream_len; i++){
-            entry = ft_entry_get(fixed_table, (unsigned char)get_src(ctx)[i]);
-            if(entry == (void *)-EINVAL)
-                return -EINVAL;
-            ftw_add_fte(&buffer, entry);
-        }
-        ctx->crc32 = update_crc(ctx->crc32, get_src(ctx), stream_len);
-        ctx->src_sz += stream_len;
-        ftw_add_fte(&buffer, &fixed_table[EOB]);
-    }
-    buffer.flush(ctx->dst, &buffer, 1);
-    return 0;
-};
-
-static int deflate_fixed_backtracking(struct gzip_ctx *ctx)
-{
-    int stream_len;
-    bool is_last = false;
-    struct ft_window buffer;
-    fixed_table_ent_t fixed_table[FIXED_PREIX_TABLE_SZ];
-    fixed_table_ent_t *entry;
-
-    init_ftw(&buffer, ctx);
-    generate_fixed_table(fixed_table);
-
-    while(!is_last){
-        stream_len = ctx->fill_src(ctx);
-        if(stream_len < ctx->read_len)
-            is_last = true;
-
-        ftw_add_bit(&buffer, is_last);
-        ftw_add_bit(&buffer, 1);
-        ftw_add_bit(&buffer, 0);
-
-        for(int i = 0; i < stream_len; i++){
-            entry = ft_entry_get(fixed_table, (unsigned char)get_src(ctx)[i]);
-            if(entry == (void *)-EINVAL)
-                return -EINVAL;
-            
-            /* TODO: backtracking here */
-            ftw_add_fte(&buffer, entry);
-        }
-        ctx->crc32 = update_crc(ctx->crc32, get_src(ctx), stream_len);
-        ctx->src_sz += stream_len;
-        ftw_add_fte(&buffer, &fixed_table[EOB]);
-    }
-    buffer.flush(ctx->dst, &buffer, 1);
-    return 0;
-};
-
-
-static int deflate(struct gzip_ctx *ctx)
-{
-    switch(ctx->btype){
-    case DFLT_UNC:
-        return deflate_uncompressed(ctx);
-    case DFLT_FIXED:
-        return deflate_fixed(ctx);
-    default:
-        printf("unsupported deflate block type\n");
-        return -EINVAL;   
-    }
-}
-
-static void pack_ftr(struct gzip_ctx *ctx)
-{
-    ctx->crc32 = convert_int(ctx->crc32);
-    ctx->src_sz = convert_int(ctx->src_sz);
-    fwrite(&ctx->crc32, 4, 1, ctx->dst);
-    fwrite(&ctx->src_sz, 4, 1, ctx->dst);
-}
 
 /* TODO: add cmd line parser */
 int main(int argc, char *argv[])
 {
     struct gzip_ctx ctx;
-    struct sliding_window sw;
 
     if(argc <= 1){
         fprintf(stderr, "destination file should be provided\n");
@@ -558,13 +728,13 @@ int main(int argc, char *argv[])
     if(argc == 2){
         ctx.__src_stdin = stdin;
         ctx.read_len = 16384;
-        ctx.fill_src = fill_src_stdin;
+        ctx.fill_src = src_fill_stdin;
         ctx.__src = malloc(ctx.read_len);
         printf("STDIN mode\n");
     } else {
         ctx.__src_stdin = NULL;
         ctx.read_len = READ_LEN_MAX_SZ;
-        ctx.fill_src = fill_src_str;
+        ctx.fill_src = src_fill_str;
         ctx.__src = argv[2];
         printf("STRING mode\n");
     }
@@ -572,11 +742,10 @@ int main(int argc, char *argv[])
 
     ctx.is_last = false;
     ctx.src_lo = 0;
-    ctx.src_sz = 0;
+    ctx.gzip_sz = 0;
     ctx.btype = DFLT_FIXED;
     ctx.src_left = ctx.read_len;
-    ctx.crc32 = 0;
-
+    ctx.gzip_crc32 = 0;
 
     pack_hdr(&ctx);
     deflate(&ctx);
