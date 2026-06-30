@@ -8,7 +8,9 @@ This is not a production compression & performance compressor. Main goal was per
 Repo contains an image and a text file (under **assets** directory).
 
 run ```make img``` to compress the image.
+
 run ```make txt``` to compress the file.
+
 run ```make nzip``` to compile nzip.
 
 Build artifacts are placed inside **build** directory
